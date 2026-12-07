@@ -11,14 +11,14 @@
     "test": "node test/codegen.test.mjs"
   },
   "dependencies": {
-    "convex": "1.29.3",
-    "convex-helpers": "0.1.105",
-    "lucide": "0.554.0",
+    "convex": "1.51.1",
+    "convex-helpers": "0.1.138",
+    "lucide": "1.88.0",
     "qrcode-generator": "2.0.4"
   },
   "devDependencies": {
-    "concurrently": "^8.2.2",
-    "typescript": "5.9.3",
-    "vite": "^5.0.10"
+    "concurrently": "10.1.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.1"
   }
 }
