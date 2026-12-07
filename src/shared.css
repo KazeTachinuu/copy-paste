@@ -181,6 +181,10 @@ body {
 }
 
 /* Responsive adjustments for toasts */
+[hidden] {
+  display: none !important;
+}
+
 @media (max-width: 640px) {
   .toast {
     min-width: 250px;

@@ -10,7 +10,9 @@ export default defineSchema({
     type: v.union(v.literal("quick"), v.literal("session")),
     expiresAt: v.number(),
     createdAt: v.number(),
+    imageId: v.optional(v.id("_storage")),
   })
     .index("by_code", ["code"])
+    .index("by_image", ["imageId"])
     .index("by_expiration", ["expiresAt"]),
 });

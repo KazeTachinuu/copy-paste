@@ -2,77 +2,71 @@ import { convex } from './convex.js';
 import { api } from '../convex/_generated/api.js';
 import { getClientId } from './clientId.js';
 
+// Normalize a Convex error into an Error with .status (and .retryAfter when rate limited).
+function toApiError(error, fallback) {
+  let data = null;
+  try {
+    const match = error.message?.match(/\{.*\}/);
+    if (match) data = JSON.parse(match[0]);
+  } catch {}
+
+  if (data?.kind === 'RateLimited') {
+    const err = new Error('Rate limited');
+    err.status = 429;
+    const retryMs = (data.retryAt || Date.now()) - Date.now();
+    err.retryAfter = Math.max(0, Math.ceil(retryMs / 1000));
+    return err;
+  }
+
+  const err = new Error(error.message || fallback);
+  err.status = error.message?.includes('not found') ? 404 : 500;
+  return err;
+}
+
 /**
  * Create a new paste
- * @param {Object} data - { text, customCode }
+ * @param {Object} data - { text, customCode, imageId }
  * @returns {Promise<Object>} - { code, text, expiresAt }
  */
 export async function createPaste(data) {
   try {
-    const result = await convex.mutation(api.pastes.createPaste, {
+    return await convex.mutation(api.pastes.createPaste, {
       text: data.text,
       customCode: data.customCode || undefined,
+      imageId: data.imageId || undefined,
       clientId: getClientId(),
     });
-    return result;
   } catch (error) {
-    // Parse ConvexError data
-    let errorData = null;
-    try {
-      const match = error.message?.match(/\{.*\}/);
-      if (match) {
-        errorData = JSON.parse(match[0]);
-      }
-    } catch {}
+    throw toApiError(error, 'Failed to create paste');
+  }
+}
 
-    // Handle rate limit errors
-    if (errorData?.kind === 'RateLimited') {
-      const err = new Error('Rate limited');
-      err.status = 429;
-      const retryMs = (errorData.retryAt || Date.now()) - Date.now();
-      err.retryAfter = Math.max(0, Math.ceil(retryMs / 1000));
-      throw err;
-    }
-
-    // Transform other Convex errors
-    const err = new Error(error.message || 'Failed to create paste');
-    err.status = 500;
-    throw err;
+/**
+ * Upload an image blob to storage
+ * @param {Blob} blob
+ * @returns {Promise<string>} storage id to pass to createPaste as imageId
+ */
+export async function uploadImage(blob) {
+  try {
+    const url = await convex.mutation(api.pastes.generateUploadUrl, { clientId: getClientId() });
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': blob.type }, body: blob });
+    if (!res.ok) throw new Error(`Upload failed (${res.status})`);
+    return (await res.json()).storageId;
+  } catch (error) {
+    throw toApiError(error, 'Failed to upload image');
   }
 }
 
 /**
  * Get a paste by code (one-time query)
  * @param {string} code
- * @returns {Promise<Object>} - { text, expiresAt }
+ * @returns {Promise<Object>} - { text, expiresAt, imageUrl }
  */
 export async function getPaste(code) {
   try {
-    const result = await convex.query(api.pastes.getPaste, { code });
-    return result;
+    return await convex.query(api.pastes.getPaste, { code });
   } catch (error) {
-    // Parse ConvexError data
-    let errorData = null;
-    try {
-      const match = error.message?.match(/\{.*\}/);
-      if (match) {
-        errorData = JSON.parse(match[0]);
-      }
-    } catch {}
-
-    // Handle rate limit errors
-    if (errorData?.kind === 'RateLimited') {
-      const err = new Error('Rate limited');
-      err.status = 429;
-      const retryMs = (errorData.retryAt || Date.now()) - Date.now();
-      err.retryAfter = Math.max(0, Math.ceil(retryMs / 1000));
-      throw err;
-    }
-
-    // Transform other Convex errors
-    const err = new Error(error.message || 'Failed to get paste');
-    err.status = error.message?.includes('not found') ? 404 : 500;
-    throw err;
+    throw toApiError(error, 'Failed to get paste');
   }
 }
 

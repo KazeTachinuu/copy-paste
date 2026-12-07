@@ -10,6 +10,12 @@ crons.interval(
 );
 
 crons.interval(
+  "cleanup orphan files",
+  { hours: 1 },
+  internal.pastes.cleanupOrphanFiles
+);
+
+crons.interval(
   "cleanup stale rate limits",
   { hours: 1 },
   internal.pastes.cleanupStaleRateLimits

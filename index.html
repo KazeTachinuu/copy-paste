@@ -76,8 +76,26 @@
       <div class="input-wrapper">
         <div id="content-stack">
           <div class="textarea-container">
-            <textarea id="main-textarea" placeholder="Paste text here..."></textarea>
-            <button id="copy-text-btn" class="icon-btn" title="Copy Text">
+            <textarea id="main-textarea" placeholder="Paste text or an image here..."></textarea>
+            <figure id="image-preview" class="image-preview" hidden>
+              <img id="preview-img" alt="Attached image">
+              <figcaption class="image-actions">
+                <button id="copy-image-btn" class="icon-btn" title="Copy image" aria-label="Copy image">
+                  <i data-lucide="copy" width="18" height="18"></i>
+                </button>
+                <button id="download-image-btn" class="icon-btn" title="Download image" aria-label="Download image">
+                  <i data-lucide="download" width="18" height="18"></i>
+                </button>
+                <button id="remove-image-btn" class="icon-btn" title="Remove image" aria-label="Remove image">
+                  <i data-lucide="x" width="18" height="18"></i>
+                </button>
+              </figcaption>
+            </figure>
+            <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+            <button id="attach-image-btn" class="icon-btn" title="Attach image" aria-label="Attach image">
+              <i data-lucide="image-plus" width="20" height="20"></i>
+            </button>
+            <button id="copy-text-btn" class="icon-btn" title="Copy Text" aria-label="Copy text">
               <i data-lucide="copy" width="20" height="20"></i>
             </button>
           </div>
@@ -87,7 +105,7 @@
 
     <!-- Floating Widget (Bottom Right) -->
     <div class="floating-widget">
-      <label id="widget-label" class="widget-label">Retrieve Code</label>
+      <button type="button" id="widget-label" class="widget-label">Retrieve Code</button>
       <div class="widget-content">
         <input type="text" id="code-input" placeholder="Enter Code" maxlength="5" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="characters">
         <button id="get-text-btn" class="icon-btn primary" title="Get Text">

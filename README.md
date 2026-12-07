@@ -1,11 +1,12 @@
 # CopyPaste
 
-Share text between devices with a short code. No login, nothing to install.
+Share text and images between devices with a short code. No login, nothing to install.
 Paste, get a code, enter it on another device or scan the QR. Codes auto-expire.
 
 ## Features
 
-- **Quick paste** — 4-character code, lasts 15 minutes.
+- **Quick paste** — 4-character code, lasts 15 minutes. Text, an image, or both.
+- **Images** — paste, drop or pick one (PNG, JPEG, WebP, GIF, 5 MB max). Compressed in the browser, deleted with the code.
 - **Session** — 5-character code, live sync across devices, lasts 1 hour.
 - **QR handoff** — scan to open pre-filled; retrieved text auto-copies.
 - Codes list with live countdowns. Dark/light. Mobile-ready.
@@ -24,7 +25,7 @@ bun run dev   # Convex + Vite; first run links a project and writes .env.local
 - `dev` — Convex + Vite together
 - `build` — production build to `dist/`
 - `preview` — serve the build
-- `test` — code-generation self-check
+- `test` — code-generation and image-sizing self-checks
 
 ## Stack
 

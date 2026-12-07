@@ -1,7 +1,8 @@
 import './shared.css';
 import './style.css';
-import { createIcons, Copy, ArrowRight, Sun, Moon, List, QrCode } from 'lucide';
-import { createPaste, getPaste, subscribeToPaste } from './api.js';
+import { createIcons, Copy, ArrowRight, Sun, Moon, List, QrCode, ImagePlus, Download, X } from 'lucide';
+import { createPaste, getPaste, subscribeToPaste, uploadImage } from './api.js';
+import { compressImage, toPng, IMAGE_TYPES, MAX_IMAGE_BYTES } from './image.js';
 import { showToast, formatRateLimitMessage } from './ui.js';
 import { PASTE, UI } from '../config/constants.js';
 import { initThemeToggle } from './theme.js';
@@ -20,6 +21,7 @@ const getTextBtn = document.getElementById('get-text-btn');
 const copyTextBtn = document.getElementById('copy-text-btn');
 const modeButtons = document.querySelectorAll('.mode-btn');
 const widgetLabel = document.getElementById('widget-label');
+const floatingWidget = document.querySelector('.floating-widget');
 const expireTimeSpan = document.getElementById('expire-time');
 const syncStatusSpan = document.getElementById('sync-status');
 const qrCodeBtn = document.getElementById('qr-code-btn');
@@ -28,6 +30,14 @@ const qrModal = document.getElementById('qr-modal');
 const qrModalSvg = document.getElementById('qr-modal-svg');
 const qrModalCode = document.getElementById('qr-modal-code');
 const qrModalClose = document.getElementById('qr-modal-close');
+const textareaContainer = document.querySelector('.textarea-container');
+const imagePreview = document.getElementById('image-preview');
+const previewImg = document.getElementById('preview-img');
+const imageInput = document.getElementById('image-input');
+const attachImageBtn = document.getElementById('attach-image-btn');
+const copyImageBtn = document.getElementById('copy-image-btn');
+const downloadImageBtn = document.getElementById('download-image-btn');
+const removeImageBtn = document.getElementById('remove-image-btn');
 
 // State
 let debounceTimer;
@@ -38,6 +48,8 @@ let lastSyncedText = '';
 let localDirty = false;
 let currentExpiresAt = null;
 let expireTickInterval = null;
+// { url, blob?, id? }: id and blob are set only for an image this device uploaded.
+let currentImage = null;
 
 function renderExpireTime() {
     if (!currentExpiresAt) {
@@ -87,7 +99,7 @@ function updateExpireTime(expiresAt) {
 initThemeToggle();
 cleanupExpiredPastes();
 createIcons({
-    icons: { Copy, ArrowRight, Sun, Moon, List, QrCode }
+    icons: { Copy, ArrowRight, Sun, Moon, List, QrCode, ImagePlus, Download, X }
 });
 
 // Check icon SVG for button feedback
@@ -158,6 +170,10 @@ function switchMode(mode, sessionCode = null) {
         stopRealtimeSync();
     }
 
+    // Images are Quick Paste only
+    attachImageBtn.hidden = mode === 'session';
+    if (mode === 'session') setImage(null);
+
     if (mode === 'session') {
         widgetLabel.textContent = 'Join Session';
         codeInput.placeholder = 'Enter code';
@@ -183,11 +199,12 @@ function switchMode(mode, sessionCode = null) {
         codeInput.placeholder = 'Enter Code';
         codeInput.maxLength = 4;
         getTextBtn.title = 'Get Text';
-        mainTextarea.placeholder = 'Paste text here...';
+        mainTextarea.placeholder = 'Paste text or an image here...';
         codeDisplayArea.classList.add('hidden');
         subtleCodeDisplay.classList.add('hidden');
         currentSessionCode = null;
     }
+    syncWidget();
 }
 
 // Event Listeners
@@ -208,6 +225,12 @@ codeInput.addEventListener('input', (e) => {
 
 mainTextarea.addEventListener('input', () => {
     handleInput();
+    syncWidget();
+});
+
+widgetLabel.addEventListener('click', () => {
+    floatingWidget.classList.remove('collapsed');
+    codeInput.focus();
 });
 
 copyTextBtn.addEventListener('click', () => {
@@ -246,6 +269,7 @@ getTextBtn.addEventListener('click', async () => {
             startRealtimeSync();
             showToast('Joined session!', 'success');
             codeInput.value = '';
+            syncWidget();
         } catch (err) {
             showToast('Session not found', 'error');
         }
@@ -268,6 +292,58 @@ copyCodeBtn.addEventListener('click', (e) => {
         showToast('Failed to copy', 'error');
     });
 });
+
+attachImageBtn.addEventListener('click', () => imageInput.click());
+imageInput.addEventListener('change', () => {
+    if (imageInput.files[0]) attachImage(imageInput.files[0]);
+    imageInput.value = '';
+});
+
+document.addEventListener('paste', (e) => {
+    // Rich copies (spreadsheets, docs) carry text plus a rendering of it: prefer the text.
+    if (e.clipboardData.getData('text/plain')) return;
+    const file = [...e.clipboardData.files].find(f => f.type.startsWith('image/'));
+    if (!file) return;
+    e.preventDefault();
+    attachImage(file);
+});
+
+textareaContainer.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    textareaContainer.classList.add('dragging');
+});
+textareaContainer.addEventListener('dragleave', () => textareaContainer.classList.remove('dragging'));
+textareaContainer.addEventListener('drop', (e) => {
+    textareaContainer.classList.remove('dragging');
+    const file = e.dataTransfer.files[0];
+    if (!file) return;
+    e.preventDefault();
+    attachImage(file);
+});
+
+copyImageBtn.addEventListener('click', () => {
+    // Pass the promise itself: Safari only allows clipboard writes started inside the click.
+    navigator.clipboard.write([new ClipboardItem({ 'image/png': imageBlob().then(toPng) })])
+        .then(() => showButtonFeedback(copyImageBtn, true, 'Image copied to clipboard!'))
+        .catch(() => showToast('Failed to copy image', 'error'));
+});
+
+downloadImageBtn.addEventListener('click', async () => {
+    try {
+        const blob = await imageBlob();
+        const url = URL.createObjectURL(blob);
+        Object.assign(document.createElement('a'), {
+            href: url,
+            download: `copypaste.${blob.type.split('/')[1] || 'png'}`,
+        }).click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+        showToast('Failed to download image', 'error');
+    }
+});
+
+removeImageBtn.addEventListener('click', () => setImage(null));
 
 qrCodeBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -324,6 +400,55 @@ function showButtonFeedback(button, showToastMessage = false, toastMessage = '')
     }, UI.FEEDBACK_DURATION);
 }
 
+// The code box matters on an empty page; once there is content it only gets in the way.
+function syncWidget() {
+    const busy = mainTextarea.value.trim() || currentImage || currentSessionCode;
+    floatingWidget.classList.toggle('collapsed', Boolean(busy));
+}
+
+function setImage(image) {
+    if (currentImage?.blob) URL.revokeObjectURL(currentImage.url);
+    currentImage = image;
+    imagePreview.hidden = !image;
+    if (image) previewImg.src = image.url;
+    else previewImg.removeAttribute('src');
+    syncWidget();
+}
+
+async function imageBlob() {
+    return currentImage.blob ?? (await fetch(currentImage.url)).blob();
+}
+
+async function attachImage(file) {
+    if (currentMode !== 'quick') {
+        showToast('Images work in Quick Paste only', 'default');
+        return;
+    }
+    if (!IMAGE_TYPES.includes(file.type)) {
+        showToast('Use a PNG, JPEG, WebP or GIF image', 'error');
+        return;
+    }
+
+    clearTimeout(debounceTimer);
+    showCodeDisplay('...', false);
+
+    let message = 'Could not read that image';
+    try {
+        const blob = await compressImage(file);
+        message = 'Image is too large (5 MB max)';
+        if (blob.size > MAX_IMAGE_BYTES) throw new Error(message);
+        message = 'Failed to upload image';
+        const id = await uploadImage(blob);
+        setImage({ id, blob, url: URL.createObjectURL(blob) });
+    } catch (err) {
+        showToast(err.status === 429 ? formatRateLimitMessage(err.retryAfter) : message, 'error');
+        codeDisplayArea.classList.add('hidden');
+        subtleCodeDisplay.classList.add('hidden');
+        return;
+    }
+    await savePaste();
+}
+
 function openQrModal(code) {
     if (!code || code === '...' || code === '----') return;
     qrModalSvg.innerHTML = qrSvg(`${location.origin}/?code=${code}`);
@@ -349,7 +474,8 @@ function showCodeDisplay(code, autoHide = true) {
 function handleInput() {
     const text = mainTextarea.value.trim();
 
-    if (!text) {
+    // An attached image is a paste on its own, so clearing its caption still saves.
+    if (!text && !currentImage?.id) {
         codeDisplayArea.classList.add('hidden');
         if (currentMode === 'quick') {
             subtleCodeDisplay.classList.add('hidden');
@@ -378,9 +504,13 @@ function handleInput() {
 
 async function savePaste() {
     const text = mainTextarea.value.trim();
-    if (!text) return;
-
     const isSession = currentMode === 'session';
+
+    // A retrieved image belongs to someone else's paste; it isn't part of a new one.
+    if (!isSession && currentImage && !currentImage.id) setImage(null);
+    const imageId = isSession ? undefined : currentImage?.id;
+    if (!text && !imageId) return;
+
     const customCode = isSession ? currentSessionCode : null;
 
     // Prevent saves when session code hasn't been generated yet
@@ -395,7 +525,7 @@ async function savePaste() {
     if (isSession) lastSyncedText = text;
 
     try {
-        const data = await createPaste({ text, customCode });
+        const data = await createPaste({ text, customCode, imageId });
 
         if (isSession) {
             // Clean only if nothing new was typed during the round-trip.
@@ -453,6 +583,8 @@ async function retrieveContent() {
         lastSyncedText = data.text || '';
         localDirty = false;
         codeDisplayArea.classList.add('hidden');
+        setImage(data.imageUrl ? { url: data.imageUrl } : null);
+        syncWidget();
 
         if (code.length === PASTE.CODE_LENGTH && data.text) {
             try {

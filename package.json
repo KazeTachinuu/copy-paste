@@ -8,7 +8,7 @@
     "dev": "concurrently \"bunx convex dev\" \"vite\"",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node test/codegen.test.mjs"
+    "test": "node test/codegen.test.mjs && node test/image.test.mjs"
   },
   "dependencies": {
     "convex": "1.51.1",

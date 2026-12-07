@@ -10,6 +10,13 @@ const CODE_LENGTH = 4;
 const SESSION_CODE_LENGTH = 5;
 const MAX_TEXT_LENGTH = 100000;
 const MINUTE = 60 * 1000;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+// No SVG: it can carry script.
+const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+// An upload must be attached to a paste within this window, so no stored file
+// outlives ATTACH_WINDOW + QUICK_PASTE_EXPIRY and the orphan sweep can go by age alone.
+const IMAGE_ATTACH_WINDOW = 10 * MINUTE;
+const FILE_MAX_AGE = 60 * MINUTE;
 
 // Per-client rate limit: 10 pastes/min sustained, can burst up to 15
 // Session mode averages ~1 paste/min (debounced), so this is generous for normal use
@@ -29,6 +36,23 @@ const GLOBAL_RATE_LIMIT = {
   period: MINUTE,
   capacity: 500,
 };
+
+// Uploads cost storage, so they get a tighter global budget than text pastes.
+const UPLOAD_GLOBAL_RATE_LIMIT = {
+  kind: "token bucket" as const,
+  rate: 60,
+  period: MINUTE,
+  capacity: 100,
+};
+
+async function limit(ctx: MutationCtx, name: string, global: typeof GLOBAL_RATE_LIMIT, clientId?: string) {
+  // Global first (protects against distributed attacks), then per client.
+  await rateLimit(ctx, { name: `${name}:global`, throws: true, config: global });
+  if (clientId && clientId.length > 128) throw new Error("Invalid clientId");
+  if (clientId) {
+    await rateLimit(ctx, { name: `${name}:client`, key: clientId, throws: true, config: PER_CLIENT_RATE_LIMIT });
+  }
+}
 
 const CODE_CHARS = '23456789ACDEFGHJKLMNPQRSTUVWXYZ'; // 31 chars, no confusing 0/O/1/I/L/B/8
 
@@ -57,39 +81,56 @@ async function findPasteByCode(
     .first();
 }
 
+export const generateUploadUrl = mutation({
+  args: { clientId: v.optional(v.string()) },
+  handler: async (ctx, { clientId }) => {
+    await limit(ctx, "upload", UPLOAD_GLOBAL_RATE_LIMIT, clientId);
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
 export const createPaste = mutation({
   args: {
     text: v.string(),
     customCode: v.optional(v.string()),
     clientId: v.optional(v.string()),
+    imageId: v.optional(v.id("_storage")),
   },
-  handler: async (ctx, { text, customCode, clientId }) => {
-    if (!text.trim()) throw new Error("Text is required");
+  handler: async (ctx, { text, customCode, clientId, imageId }) => {
+    if (!text.trim() && !imageId) throw new Error("Text is required");
     if (text.length > MAX_TEXT_LENGTH) {
       throw new Error(`Text exceeds maximum length of ${MAX_TEXT_LENGTH} characters`);
     }
-
-    // Apply global rate limit first (protects against distributed attacks)
-    await rateLimit(ctx, {
-      name: "createPaste:global",
-      throws: true,
-      config: GLOBAL_RATE_LIMIT,
-    });
-
-    // Apply per-client rate limit (if clientId provided)
-    if (clientId && clientId.length > 128) {
-      throw new Error("Invalid clientId");
+    if (imageId && customCode !== undefined) {
+      throw new Error("Images are not supported in sessions");
     }
-    if (clientId) {
-      await rateLimit(ctx, {
-        name: "createPaste:client",
-        key: clientId,
-        throws: true,
-        config: PER_CLIENT_RATE_LIMIT,
-      });
-    }
+
+    await limit(ctx, "createPaste", GLOBAL_RATE_LIMIT, clientId);
 
     const now = Date.now();
+
+    if (imageId) {
+      // One paste per image: the unguessable storage id doubles as the edit token,
+      // so re-saving with it updates the caption and keeps the same code.
+      const existing = await ctx.db
+        .query("pastes")
+        .withIndex("by_image", (q) => q.eq("imageId", imageId))
+        .first();
+      if (existing) {
+        if (existing.expiresAt < now) throw new Error("Paste not found or expired");
+        await ctx.db.patch(existing._id, { text });
+        return { code: existing.code, text, expiresAt: existing.expiresAt, type: existing.type, createdAt: existing.createdAt };
+      }
+
+      // The upload URL enforces nothing, so validate what actually landed in storage.
+      // A throw rolls back the whole mutation, so a rejected file can't be deleted
+      // here: cleanupOrphanFiles sweeps it.
+      const file = await ctx.db.system.get("_storage", imageId);
+      if (!file || file._creationTime < now - IMAGE_ATTACH_WINDOW) throw new Error("Image not found");
+      if (file.size > MAX_IMAGE_BYTES) throw new Error("Image is too large");
+      if (!IMAGE_TYPES.includes(file.contentType ?? "")) throw new Error("Unsupported image type");
+    }
+
     let code: string;
     let expiresAt: number;
     let type: "quick" | "session";
@@ -124,6 +165,7 @@ export const createPaste = mutation({
       type,
       expiresAt,
       createdAt: now,
+      imageId,
     });
 
     return { code, text, expiresAt, type, createdAt: now };
@@ -152,6 +194,7 @@ export const getPaste = query({
       type: paste.type,
       expiresAt: paste.expiresAt,
       createdAt: paste.createdAt,
+      imageUrl: paste.imageId ? await ctx.storage.getUrl(paste.imageId) : null,
     };
   },
 });
@@ -190,6 +233,7 @@ export const cleanupExpired = internalMutation({
       .take(500);
 
     for (const paste of expired) {
+      if (paste.imageId) await ctx.storage.delete(paste.imageId);
       await ctx.db.delete(paste._id);
     }
 
@@ -201,23 +245,47 @@ export const cleanupExpired = internalMutation({
   },
 });
 
+// Cron job: delete stored files nothing can reference anymore (uploads never
+// attached, or rejected by createPaste). Age alone decides, see FILE_MAX_AGE.
+export const cleanupOrphanFiles = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const cutoff = Date.now() - FILE_MAX_AGE;
+    const oldest = await ctx.db.system.query("_storage").order("asc").take(200);
+    const stale = oldest.filter((f) => f._creationTime < cutoff);
+
+    for (const file of stale) {
+      await ctx.storage.delete(file._id);
+    }
+
+    if (stale.length === 200) {
+      await ctx.scheduler.runAfter(0, internal.pastes.cleanupOrphanFiles, {});
+    }
+
+    return { deleted: stale.length };
+  },
+});
+
 // Cron job: Clean up stale per-client rate limit rows
 const RATE_LIMIT_STALE_THRESHOLD = 60 * MINUTE; // 1 hour
 export const cleanupStaleRateLimits = internalMutation({
   args: {},
   handler: async (ctx) => {
     const cutoff = Date.now() - RATE_LIMIT_STALE_THRESHOLD;
-    const staleRows = await ctx.db
-      .query("rateLimits")
-      .withIndex("name", (q) => q.eq("name", "createPaste:client"))
-      .filter((q) => q.lt(q.field("ts"), cutoff))
-      .take(500);
+    const staleRows = [];
+    for (const name of ["createPaste:client", "upload:client"]) {
+      staleRows.push(...await ctx.db
+        .query("rateLimits")
+        .withIndex("name", (q) => q.eq("name", name))
+        .filter((q) => q.lt(q.field("ts"), cutoff))
+        .take(250));
+    }
 
     for (const row of staleRows) {
       await ctx.db.delete(row._id);
     }
 
-    if (staleRows.length === 500) {
+    if (staleRows.length >= 250) {
       await ctx.scheduler.runAfter(0, internal.pastes.cleanupStaleRateLimits, {});
     }
 
