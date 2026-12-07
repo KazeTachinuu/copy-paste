@@ -1,5 +1,6 @@
-// Keep in sync with MAX_IMAGE_BYTES / IMAGE_TYPES in convex/pastes.ts (the server is the authority).
+// Keep in sync with the same constants in convex/pastes.ts (the server is the authority).
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_IMAGES = 6;
 export const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 
 // Tuning knobs: longest side in pixels, and WebP quality (0 to 1).

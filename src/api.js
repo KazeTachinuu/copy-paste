@@ -3,10 +3,11 @@ import { api } from '../convex/_generated/api.js';
 import { getClientId } from './clientId.js';
 
 // Normalize a Convex error into an Error with .status (and .retryAfter when rate limited).
+// Only ConvexError data survives in production; plain error messages are stripped.
 function toApiError(error, fallback) {
-  let data = null;
+  let data = error.data ?? null;
   try {
-    const match = error.message?.match(/\{.*\}/);
+    const match = !data && error.message?.match(/\{.*\}/);
     if (match) data = JSON.parse(match[0]);
   } catch {}
 
@@ -19,21 +20,25 @@ function toApiError(error, fallback) {
   }
 
   const err = new Error(error.message || fallback);
-  err.status = error.message?.includes('not found') ? 404 : 500;
+  err.status = data?.kind === 'NotFound' ? 404 : 500;
   return err;
 }
 
 /**
  * Create a new paste
- * @param {Object} data - { text, customCode, imageId }
- * @returns {Promise<Object>} - { code, text, expiresAt }
+ * @param {Object} data - { text, customCode, addImages, removeImages, edit }
+ *   addImages / removeImages: storage ids to attach to or drop from the paste
+ *   edit: { code, key } to update a quick paste this device created
+ * @returns {Promise<Object>} - { code, text, expiresAt, editKey }
  */
 export async function createPaste(data) {
   try {
     return await convex.mutation(api.pastes.createPaste, {
       text: data.text,
       customCode: data.customCode || undefined,
-      imageId: data.imageId || undefined,
+      addImages: data.addImages,
+      removeImages: data.removeImages,
+      edit: data.edit,
       clientId: getClientId(),
     });
   } catch (error) {
@@ -44,7 +49,7 @@ export async function createPaste(data) {
 /**
  * Upload an image blob to storage
  * @param {Blob} blob
- * @returns {Promise<string>} storage id to pass to createPaste as imageId
+ * @returns {Promise<string>} storage id to pass in createPaste's addImages
  */
 export async function uploadImage(blob) {
   try {
@@ -60,7 +65,7 @@ export async function uploadImage(blob) {
 /**
  * Get a paste by code (one-time query)
  * @param {string} code
- * @returns {Promise<Object>} - { text, expiresAt, imageUrl }
+ * @returns {Promise<Object>} - { text, expiresAt, images: [{ url, id? }] }
  */
 export async function getPaste(code) {
   try {

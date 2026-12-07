@@ -2,7 +2,7 @@ import './shared.css';
 import './style.css';
 import { createIcons, Copy, ArrowRight, Sun, Moon, List, QrCode, ImagePlus, Download, X } from 'lucide';
 import { createPaste, getPaste, subscribeToPaste, uploadImage } from './api.js';
-import { compressImage, toPng, IMAGE_TYPES, MAX_IMAGE_BYTES } from './image.js';
+import { compressImage, toPng, IMAGE_TYPES, MAX_IMAGE_BYTES, MAX_IMAGES } from './image.js';
 import { showToast, formatRateLimitMessage } from './ui.js';
 import { PASTE, UI } from '../config/constants.js';
 import { initThemeToggle } from './theme.js';
@@ -31,13 +31,10 @@ const qrModalSvg = document.getElementById('qr-modal-svg');
 const qrModalCode = document.getElementById('qr-modal-code');
 const qrModalClose = document.getElementById('qr-modal-close');
 const textareaContainer = document.querySelector('.textarea-container');
-const imagePreview = document.getElementById('image-preview');
-const previewImg = document.getElementById('preview-img');
+const imageStrip = document.getElementById('image-strip');
+const imageTileTemplate = document.getElementById('image-tile');
 const imageInput = document.getElementById('image-input');
 const attachImageBtn = document.getElementById('attach-image-btn');
-const copyImageBtn = document.getElementById('copy-image-btn');
-const downloadImageBtn = document.getElementById('download-image-btn');
-const removeImageBtn = document.getElementById('remove-image-btn');
 
 // State
 let debounceTimer;
@@ -48,8 +45,19 @@ let lastSyncedText = '';
 let localDirty = false;
 let currentExpiresAt = null;
 let expireTickInterval = null;
-// { url, blob?, id? }: id and blob are set only for an image this device uploaded.
-let currentImage = null;
+// Each is { url, id?, blob? }. id: the server lets this device keep or drop the image
+// (own uploads, and every image of a session). blob: only for own uploads.
+let images = [];
+// { code, key } of the quick paste being composed, so further edits keep its code.
+let quickEdit = null;
+// Image ids the server holds for that quick paste; saves send the difference.
+let savedIds = [];
+// Bumped whenever the user moves on to another paste, so work still in flight
+// for the previous one (uploads, saves) can tell it is stale.
+let composeGen = 0;
+let pendingUploads = 0;
+// Saves run one at a time: each may depend on what the previous one returned.
+let saveQueue = Promise.resolve();
 
 function renderExpireTime() {
     if (!currentExpiresAt) {
@@ -99,7 +107,8 @@ function updateExpireTime(expiresAt) {
 initThemeToggle();
 cleanupExpiredPastes();
 createIcons({
-    icons: { Copy, ArrowRight, Sun, Moon, List, QrCode, ImagePlus, Download, X }
+    icons: { Copy, ArrowRight, Sun, Moon, List, QrCode, ImagePlus, Download, X },
+    inTemplates: true,
 });
 
 // Check icon SVG for button feedback
@@ -111,6 +120,12 @@ const codeFromUrl = urlParams.get('code');
 if (codeFromUrl && (codeFromUrl.length === PASTE.CODE_LENGTH || codeFromUrl.length === PASTE.SESSION_CODE_LENGTH)) {
     codeInput.value = codeFromUrl;
     setTimeout(() => retrieveContent(), 100);
+}
+
+function resetCompose() {
+    quickEdit = null;
+    savedIds = [];
+    composeGen++;
 }
 
 function startRealtimeSync() {
@@ -125,7 +140,12 @@ function startRealtimeSync() {
     // Subscribe to real-time updates
     unsubscribeFromPaste = subscribeToPaste(currentSessionCode, (data) => {
         // Ignore if we're not in the right mode or if data is null (paste doesn't exist yet)
-        if (!data || currentMode !== 'session' || !currentSessionCode) return;
+        if (currentMode !== 'session' || !currentSessionCode) return;
+        if (!data) {
+            // Expired or not created yet: either way the server holds no images.
+            if (images.length) setImages([]);
+            return;
+        }
 
         if (data.text !== lastSyncedText) {
             if (data.text === mainTextarea.value) {
@@ -142,6 +162,11 @@ function startRealtimeSync() {
                 lastSyncedText = data.text;
             }
             // else: local edit in flight; our pending save reconciles it, so don't clobber.
+        }
+
+        // The server is the source of truth for a session's images.
+        if (data.images.map(i => i.url).join() !== images.map(i => i.url).join()) {
+            setImages(data.images);
         }
 
         updateExpireTime(data.expiresAt);
@@ -170,9 +195,9 @@ function switchMode(mode, sessionCode = null) {
         stopRealtimeSync();
     }
 
-    // Images are Quick Paste only
-    attachImageBtn.hidden = mode === 'session';
-    if (mode === 'session') setImage(null);
+    // Images belong to the paste they were attached to, not to the next mode.
+    setImages([]);
+    resetCompose();
 
     if (mode === 'session') {
         widgetLabel.textContent = 'Join Session';
@@ -266,6 +291,9 @@ getTextBtn.addEventListener('click', async () => {
             subtleCodeDisplay.classList.remove('hidden');
             updateExpireTime(data.expiresAt);
             trackInteraction(code, data.expiresAt, data.createdAt);
+            resetCompose();
+            setImages(data.images);
+            stopRealtimeSync(); // in case another session was open
             startRealtimeSync();
             showToast('Joined session!', 'success');
             codeInput.value = '';
@@ -295,17 +323,17 @@ copyCodeBtn.addEventListener('click', (e) => {
 
 attachImageBtn.addEventListener('click', () => imageInput.click());
 imageInput.addEventListener('change', () => {
-    if (imageInput.files[0]) attachImage(imageInput.files[0]);
+    attachImages([...imageInput.files]);
     imageInput.value = '';
 });
 
 document.addEventListener('paste', (e) => {
     // Rich copies (spreadsheets, docs) carry text plus a rendering of it: prefer the text.
     if (e.clipboardData.getData('text/plain')) return;
-    const file = [...e.clipboardData.files].find(f => f.type.startsWith('image/'));
-    if (!file) return;
+    const files = [...e.clipboardData.files].filter(f => f.type.startsWith('image/'));
+    if (!files.length) return;
     e.preventDefault();
-    attachImage(file);
+    attachImages(files);
 });
 
 textareaContainer.addEventListener('dragover', (e) => {
@@ -316,34 +344,10 @@ textareaContainer.addEventListener('dragover', (e) => {
 textareaContainer.addEventListener('dragleave', () => textareaContainer.classList.remove('dragging'));
 textareaContainer.addEventListener('drop', (e) => {
     textareaContainer.classList.remove('dragging');
-    const file = e.dataTransfer.files[0];
-    if (!file) return;
+    if (!e.dataTransfer.files.length) return;
     e.preventDefault();
-    attachImage(file);
+    attachImages([...e.dataTransfer.files]);
 });
-
-copyImageBtn.addEventListener('click', () => {
-    // Pass the promise itself: Safari only allows clipboard writes started inside the click.
-    navigator.clipboard.write([new ClipboardItem({ 'image/png': imageBlob().then(toPng) })])
-        .then(() => showButtonFeedback(copyImageBtn, true, 'Image copied to clipboard!'))
-        .catch(() => showToast('Failed to copy image', 'error'));
-});
-
-downloadImageBtn.addEventListener('click', async () => {
-    try {
-        const blob = await imageBlob();
-        const url = URL.createObjectURL(blob);
-        Object.assign(document.createElement('a'), {
-            href: url,
-            download: `copypaste.${blob.type.split('/')[1] || 'png'}`,
-        }).click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch {
-        showToast('Failed to download image', 'error');
-    }
-});
-
-removeImageBtn.addEventListener('click', () => setImage(null));
 
 qrCodeBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -402,51 +406,120 @@ function showButtonFeedback(button, showToastMessage = false, toastMessage = '')
 
 // The code box matters on an empty page; once there is content it only gets in the way.
 function syncWidget() {
-    const busy = mainTextarea.value.trim() || currentImage || currentSessionCode;
+    const busy = mainTextarea.value.trim() || images.length || currentSessionCode;
     floatingWidget.classList.toggle('collapsed', Boolean(busy));
 }
 
-function setImage(image) {
-    if (currentImage?.blob) URL.revokeObjectURL(currentImage.url);
-    currentImage = image;
-    imagePreview.hidden = !image;
-    if (image) previewImg.src = image.url;
-    else previewImg.removeAttribute('src');
+function setImages(next) {
+    for (const image of images) {
+        if (image.blob && !next.includes(image)) URL.revokeObjectURL(image.url);
+    }
+    images = next;
+    imageStrip.replaceChildren(...images.map(imageTile));
+    imageStrip.hidden = !images.length;
     syncWidget();
 }
 
-async function imageBlob() {
-    return currentImage.blob ?? (await fetch(currentImage.url)).blob();
+function imageTile(image, index, all) {
+    const tile = imageTileTemplate.content.firstElementChild.cloneNode(true);
+    tile.querySelector('img').src = image.url;
+    tile.querySelector('img').alt = `Attached image ${index + 1} of ${all.length}`;
+    tile.querySelector('a').href = image.url;
+    const blob = async () => image.blob ?? (await fetch(image.url)).blob();
+    const button = (action) => tile.querySelector(`[data-action="${action}"]`);
+    for (const action of ['copy', 'download', 'remove']) {
+        button(action).setAttribute('aria-label', `${button(action).title} ${index + 1}`);
+    }
+
+    button('copy').addEventListener('click', () => {
+        // Pass the promise itself: Safari only allows clipboard writes started inside the click.
+        navigator.clipboard.write([new ClipboardItem({ 'image/png': blob().then(toPng) })])
+            .then(() => showButtonFeedback(button('copy'), true, 'Image copied to clipboard!'))
+            .catch(() => showToast('Failed to copy image', 'error'));
+    });
+
+    button('download').addEventListener('click', async () => {
+        try {
+            const file = await blob();
+            const url = URL.createObjectURL(file);
+            Object.assign(document.createElement('a'), {
+                href: url,
+                download: `copypaste.${file.type.split('/')[1] || 'png'}`,
+            }).click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch {
+            showToast('Failed to download image', 'error');
+        }
+    });
+
+    button('remove').addEventListener('click', () => {
+        setImages(images.filter(i => i !== image));
+        // Keep keyboard focus in the strip instead of dropping it to the page.
+        const next = imageStrip.children[Math.min(index, images.length - 1)];
+        (next?.querySelector('[data-action="remove"]') ?? attachImageBtn).focus();
+        // A retrieved quick paste isn't ours to edit: removing only hides the image here.
+        if (currentMode === 'session') savePaste({ remove: [image.id] });
+        else if (image.id) savePaste();
+    });
+
+    return tile;
 }
 
-async function attachImage(file) {
-    if (currentMode !== 'quick') {
-        showToast('Images work in Quick Paste only', 'default');
-        return;
-    }
-    if (!IMAGE_TYPES.includes(file.type)) {
-        showToast('Use a PNG, JPEG, WebP or GIF image', 'error');
+async function attachImages(files) {
+    files = files.filter(f => IMAGE_TYPES.includes(f.type));
+    if (!files.length) {
+        showToast('Use PNG, JPEG, WebP or GIF images', 'error');
         return;
     }
 
-    clearTimeout(debounceTimer);
-    showCodeDisplay('...', false);
+    const isSession = currentMode === 'session';
+    // Images retrieved from someone else's quick paste don't carry over into a new one.
+    if (!isSession && images.some(i => !i.id)) setImages([]);
 
-    let message = 'Could not read that image';
-    try {
-        const blob = await compressImage(file);
-        message = 'Image is too large (5 MB max)';
-        if (blob.size > MAX_IMAGE_BYTES) throw new Error(message);
-        message = 'Failed to upload image';
-        const id = await uploadImage(blob);
-        setImage({ id, blob, url: URL.createObjectURL(blob) });
-    } catch (err) {
-        showToast(err.status === 429 ? formatRateLimitMessage(err.retryAfter) : message, 'error');
-        codeDisplayArea.classList.add('hidden');
-        subtleCodeDisplay.classList.add('hidden');
-        return;
+    const room = MAX_IMAGES - images.length - pendingUploads;
+    if (files.length > room) showToast(`A paste holds up to ${MAX_IMAGES} images`, 'error');
+    files = files.slice(0, Math.max(0, room));
+    if (!files.length) return;
+
+    const gen = composeGen;
+    const added = [];
+    pendingUploads += files.length;
+    attachImageBtn.setAttribute('aria-busy', 'true');
+    for (const file of files) {
+        let message = 'Could not read that image';
+        try {
+            const blob = await compressImage(file);
+            message = 'Image is too large (5 MB max)';
+            if (blob.size > MAX_IMAGE_BYTES) throw new Error(message);
+            message = 'Failed to upload image';
+            added.push({ id: await uploadImage(blob), blob });
+        } catch (err) {
+            showToast(err.status === 429 ? formatRateLimitMessage(err.retryAfter) : message, 'error');
+        }
     }
-    await savePaste();
+    pendingUploads -= files.length;
+    if (!pendingUploads) attachImageBtn.removeAttribute('aria-busy');
+
+    // The user moved on to another paste while uploading: these uploads are swept server-side.
+    if (gen !== composeGen || !added.length) return;
+
+    if (isSession) {
+        // Previews arrive through the live subscription, like on every other device.
+        ensureSession();
+        await savePaste({ add: added.map(a => a.id) });
+    } else {
+        setImages([...images, ...added.map(a => ({ ...a, url: URL.createObjectURL(a.blob) }))]);
+        await savePaste();
+    }
+}
+
+// Returns true when it just created the session.
+function ensureSession() {
+    if (currentSessionCode) return false;
+    currentSessionCode = generateCode(PASTE.SESSION_CODE_LENGTH);
+    showCodeDisplay(currentSessionCode);
+    showToast(`Session created: ${currentSessionCode}`, 'success');
+    return true;
 }
 
 function openQrModal(code) {
@@ -473,25 +546,23 @@ function showCodeDisplay(code, autoHide = true) {
 
 function handleInput() {
     const text = mainTextarea.value.trim();
+    const isSession = currentMode === 'session';
 
-    // An attached image is a paste on its own, so clearing its caption still saves.
-    if (!text && !currentImage?.id) {
+    // Images are a paste on their own, so clearing their caption still saves.
+    if (!text && (isSession || !images.some(i => i.id))) {
         codeDisplayArea.classList.add('hidden');
-        if (currentMode === 'quick') {
+        // An upload in flight still belongs to this paste: don't abandon it.
+        if (!isSession && !pendingUploads) {
             subtleCodeDisplay.classList.add('hidden');
+            resetCompose(); // Whatever is typed next starts a new paste.
         }
         return;
     }
 
-    if (currentMode === 'session') localDirty = true;
+    if (isSession) localDirty = true;
 
-    // Auto-generate session code if in session mode and no code exists
-    if (currentMode === 'session' && !currentSessionCode) {
-        currentSessionCode = generateCode(PASTE.SESSION_CODE_LENGTH);
-        showCodeDisplay(currentSessionCode);
-        showToast(`Session created: ${currentSessionCode}`, 'success');
-
-        // Create paste immediately so others can join right away
+    // First keystroke in session mode: create the paste right away so others can join.
+    if (isSession && ensureSession()) {
         savePaste();
         return; // Don't debounce the initial save
     }
@@ -502,30 +573,48 @@ function handleInput() {
     }, UI.DEBOUNCE_DELAY);
 }
 
-async function savePaste() {
+// change (sessions only): { add, remove } lists of image ids. Quick pastes work theirs out.
+function savePaste(change) {
+    saveQueue = saveQueue.then(() => doSave(change));
+    return saveQueue;
+}
+
+async function doSave({ add = [], remove = [] } = {}) {
+    const gen = composeGen;
     const text = mainTextarea.value.trim();
     const isSession = currentMode === 'session';
-
-    // A retrieved image belongs to someone else's paste; it isn't part of a new one.
-    if (!isSession && currentImage && !currentImage.id) setImage(null);
-    const imageId = isSession ? undefined : currentImage?.id;
-    if (!text && !imageId) return;
-
-    const customCode = isSession ? currentSessionCode : null;
 
     // Prevent saves when session code hasn't been generated yet
     if (isSession && !currentSessionCode) return;
 
-    // Show loading state for quick paste
+    // Images retrieved from someone else's quick paste aren't part of a new one.
+    if (!isSession && images.some(i => !i.id)) setImages([]);
+
+    const edit = isSession ? undefined : quickEdit ?? undefined;
+    const ids = images.map(i => i.id);
     if (!isSession) {
-        showCodeDisplay('...', false);
+        add = ids.filter(id => !savedIds.includes(id));
+        remove = savedIds.filter(id => !ids.includes(id));
     }
+
+    // Nothing to create. An update still goes through: it may be removing the last image.
+    const emptied = !isSession && !text && !ids.length;
+    if (isSession ? !text && !add.length && !remove.length : emptied && !edit) return;
+
+    if (!isSession && !edit) showCodeDisplay('...', false);
 
     // Record our own write up front so its realtime echo isn't treated as a remote change.
     if (isSession) lastSyncedText = text;
 
     try {
-        const data = await createPaste({ text, customCode, imageId });
+        const data = await createPaste({
+            text,
+            customCode: isSession ? currentSessionCode : null,
+            addImages: add,
+            removeImages: remove,
+            edit,
+        });
+        if (gen !== composeGen) return;
 
         if (isSession) {
             // Clean only if nothing new was typed during the round-trip.
@@ -533,13 +622,34 @@ async function savePaste() {
             if (!unsubscribeFromPaste) {
                 startRealtimeSync();
             }
+        } else if (emptied) {
+            // The paste was emptied: retire its code.
+            resetCompose();
+            codeDisplayArea.classList.add('hidden');
+            subtleCodeDisplay.classList.add('hidden');
+            return;
         } else {
-            showCodeDisplay(data.code);
+            savedIds = ids;
+            if (!edit) {
+                quickEdit = { code: data.code, key: data.editKey };
+                showCodeDisplay(data.code);
+            }
         }
 
         updateExpireTime(data.expiresAt);
         trackInteraction(data.code, data.expiresAt, data.createdAt);
     } catch (err) {
+        if (gen !== composeGen) return;
+
+        if (edit && err.status === 404) {
+            // The paste timed out while being edited, and its images went with it.
+            resetCompose();
+            setImages([]);
+            subtleCodeDisplay.classList.add('hidden');
+            showToast('That code expired', 'default');
+            return doSave();
+        }
+
         const message = err.status === 429 ? formatRateLimitMessage(err.retryAfter)
                       : (isSession ? 'Failed to sync' : 'Failed to save');
 
@@ -550,7 +660,8 @@ async function savePaste() {
 
         showToast(message, 'error');
 
-        if (!isSession) {
+        // A failed update leaves the existing code valid.
+        if (!isSession && !edit) {
             codeDisplayArea.classList.add('hidden');
             subtleCodeDisplay.classList.add('hidden');
         }
@@ -583,7 +694,8 @@ async function retrieveContent() {
         lastSyncedText = data.text || '';
         localDirty = false;
         codeDisplayArea.classList.add('hidden');
-        setImage(data.imageUrl ? { url: data.imageUrl } : null);
+        setImages(data.images);
+        resetCompose();
         syncWidget();
 
         if (code.length === PASTE.CODE_LENGTH && data.text) {
@@ -597,7 +709,7 @@ async function retrieveContent() {
     } catch (err) {
         if (err.status === 429) {
             showToast(formatRateLimitMessage(err.retryAfter), 'error');
-        } else if (err.message && (err.message.includes('not found') || err.message.includes('expired'))) {
+        } else if (err.status === 404) {
             showToast('Code not found or expired', 'error');
         } else {
             console.error('Error retrieving paste:', err);

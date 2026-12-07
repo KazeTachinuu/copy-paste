@@ -10,9 +10,13 @@ export default defineSchema({
     type: v.union(v.literal("quick"), v.literal("session")),
     expiresAt: v.number(),
     createdAt: v.number(),
-    imageId: v.optional(v.id("_storage")),
+    imageIds: v.optional(v.array(v.id("_storage"))),
+    // Quick pastes only: lets the creating device update its paste in place.
+    editKey: v.optional(v.string()),
   })
     .index("by_code", ["code"])
-    .index("by_image", ["imageId"])
     .index("by_expiration", ["expiresAt"]),
+  // One row per stored file that a paste currently holds. Tells the orphan sweep
+  // what is still in use and keeps a file from being attached to two pastes.
+  imageRefs: defineTable({ storageId: v.id("_storage") }).index("by_storage", ["storageId"]),
 });

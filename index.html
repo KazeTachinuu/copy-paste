@@ -77,22 +77,25 @@
         <div id="content-stack">
           <div class="textarea-container">
             <textarea id="main-textarea" placeholder="Paste text or an image here..."></textarea>
-            <figure id="image-preview" class="image-preview" hidden>
-              <img id="preview-img" alt="Attached image">
-              <figcaption class="image-actions">
-                <button id="copy-image-btn" class="icon-btn" title="Copy image" aria-label="Copy image">
-                  <i data-lucide="copy" width="18" height="18"></i>
-                </button>
-                <button id="download-image-btn" class="icon-btn" title="Download image" aria-label="Download image">
-                  <i data-lucide="download" width="18" height="18"></i>
-                </button>
-                <button id="remove-image-btn" class="icon-btn" title="Remove image" aria-label="Remove image">
-                  <i data-lucide="x" width="18" height="18"></i>
-                </button>
-              </figcaption>
-            </figure>
-            <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
-            <button id="attach-image-btn" class="icon-btn" title="Attach image" aria-label="Attach image">
+            <div id="image-strip" class="image-strip" hidden></div>
+            <template id="image-tile">
+              <figure class="image-tile">
+                <a target="_blank" rel="noopener" title="Open full size"><img alt="Attached image"></a>
+                <figcaption class="image-actions">
+                  <button class="icon-btn" data-action="copy" title="Copy image" aria-label="Copy image">
+                    <i data-lucide="copy" width="16" height="16"></i>
+                  </button>
+                  <button class="icon-btn" data-action="download" title="Download image" aria-label="Download image">
+                    <i data-lucide="download" width="16" height="16"></i>
+                  </button>
+                  <button class="icon-btn" data-action="remove" title="Remove image" aria-label="Remove image">
+                    <i data-lucide="x" width="16" height="16"></i>
+                  </button>
+                </figcaption>
+              </figure>
+            </template>
+            <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+            <button id="attach-image-btn" class="icon-btn" title="Attach images" aria-label="Attach images">
               <i data-lucide="image-plus" width="20" height="20"></i>
             </button>
             <button id="copy-text-btn" class="icon-btn" title="Copy Text" aria-label="Copy text">

@@ -164,28 +164,50 @@ body {
 }
 
 /* Image attachment */
-.image-preview {
-  margin: 0;
-  padding: 0.75rem clamp(1rem, 2vw, 2rem);
+.image-strip {
   display: flex;
-  align-items: flex-end;
-  gap: 0.5rem;
+  gap: 0.75rem;
+  padding: 0.75rem clamp(1rem, 2vw, 2rem);
   border-top: 1px solid var(--card-border);
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--card-border) transparent;
 }
 
-.image-preview img {
-  max-width: min(100%, 420px);
-  max-height: 32vh;
+.image-tile {
+  position: relative;
+  margin: 0;
+  flex: none;
   border-radius: 10px;
-  object-fit: contain;
+  overflow: hidden;
+}
+
+.image-tile a {
+  display: block;
+}
+
+.image-tile img {
+  display: block;
+  height: clamp(96px, 18vh, 160px);
+  min-width: 104px;
+  max-width: 280px;
+  object-fit: cover;
 }
 
 .image-actions {
+  position: absolute;
+  inset: auto 0 0 0;
   display: flex;
+  justify-content: center;
+  gap: 2px;
+  padding: 2px;
+  background: rgba(15, 23, 42, 0.7);
 }
 
 .image-actions .icon-btn {
-  padding: 8px;
+  padding: 6px;
+  border-radius: 8px;
+  color: #e2e8f0;
 }
 
 #attach-image-btn {
@@ -196,6 +218,19 @@ body {
   border-radius: 8px;
   padding: 8px;
   opacity: 0.6;
+}
+
+.image-tile a:focus-visible {
+  outline: 2px solid var(--primary-color);
+  outline-offset: -2px;
+}
+
+#attach-image-btn[aria-busy] {
+  animation: uploading 1s ease-in-out infinite alternate;
+}
+
+@keyframes uploading {
+  to { opacity: 0.25; }
 }
 
 #attach-image-btn:hover {
